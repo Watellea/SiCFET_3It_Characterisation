@@ -68,6 +68,10 @@ class SiCGUIApp:
                                       foreground="green")
         self.lbl_temp_val.pack(anchor=tk.W, pady=3)
 
+        self.lbl_temp_slope = ttk.Label(val_frame, text="Pente Temp. : --- °C/min", font=("Arial", 10, "bold"),
+                                        foreground="darkgreen")
+        self.lbl_temp_slope.pack(anchor=tk.W, pady=3)
+
         # 2. Paramètres (Objectif de courant & Fréquence)
         param_frame = ttk.LabelFrame(control_frame, text="Paramètres de Régulation", padding=10)
         param_frame.pack(fill=tk.X, pady=10)
@@ -107,10 +111,19 @@ class SiCGUIApp:
         self.plot_frame = ttk.Frame(main_frame)
         self.plot_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
 
+    def _configure_plain_axes(self):
+        for ax in (self.ax1, self.ax2, self.ax3):
+            formatter = ScalarFormatter(useOffset=False, style="plain")
+            formatter.set_scientific(False)
+            ax.yaxis.set_major_formatter(formatter)
+            ax.xaxis.set_major_formatter(formatter)
+            ax.ticklabel_format(style="plain", axis="both", useOffset=False)
+
     def setup_matplotlib(self):
         # Création des 3 subplots intégrés dans Tkinter
         self.fig, (self.ax1, self.ax2, self.ax3) = plt.subplots(3, 1, figsize=(6, 7), sharex=True)
         self.fig.suptitle(f"Monitoring SiC - Grille fixe à {self.voltage_grille}V", fontsize=12)
+        self._configure_plain_axes()
 
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.plot_frame)
         self.canvas.draw()
@@ -133,6 +146,11 @@ class SiCGUIApp:
         active = self.chk_heating_var.get()
         self.labjack.mesure_mode(active)
         print(f"🔄 Mode chauffe basculé à : {active}")
+        if active:
+            self.labjack.stabilise()
+        else:
+            self.labjack.current_obj = 0
+            self.labjack.set_gate_voltage(0)
 
     def emergency_stop(self):
         self.is_running = False
@@ -198,6 +216,21 @@ class SiCGUIApp:
                 self.voltages.pop(0)
                 self.temps.pop(0)
 
+            # Calcul de la pente de température en °C/min sur la fenêtre glissante
+            slope_c_per_min = None
+            if len(self.times) >= 2 and (self.times[-1] - self.times[0]) > 0:
+                slope_c_per_sec, _ = np.polyfit(self.times, self.temps, 1)
+                slope_c_per_min = slope_c_per_sec * 60.0
+
+            # Mise à jour des affichages numériques sur l'interface
+            self.lbl_current_val.config(text=f"Courant : {current:.3f} A")
+            self.lbl_voltage_val.config(text=f"V_forward : {fwd_voltage:.3f} V")
+            self.lbl_temp_val.config(text=f"Température : {temp:.2f} °C")
+            if slope_c_per_min is not None:
+                self.lbl_temp_slope.config(text=f"Pente Temp. : {slope_c_per_min:+.2f} °C/min")
+            else:
+                self.lbl_temp_slope.config(text="Pente Temp. : --- °C/min")
+
             # Actualisation des graphiques
             self.ax1.clear()
             self.ax1.plot(self.times, self.currents, 'r-', lw=1.5)
@@ -215,6 +248,7 @@ class SiCGUIApp:
             self.ax3.set_xlabel("Temps (s)")
             self.ax3.grid(True)
 
+            self._configure_plain_axes()
             self.fig.tight_layout()
             self.canvas.draw()
 
