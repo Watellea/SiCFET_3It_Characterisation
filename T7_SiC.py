@@ -19,6 +19,7 @@ class T7_SiC(object):
     handle = None
     current_obj = 0
     current_gate_voltage = 0
+    current_offset = 0
 
     def __init__(self, handle):
         self.handle = handle
@@ -44,9 +45,16 @@ class T7_SiC(object):
         ljm.eWriteName(handle, "AIN_ALL_RESOLUTION_INDEX", 10)
         self.set_gate_voltage(0)
 
+        time.sleep(0.5)
+        avg = 0
+        for i in range(10):
+            avg = avg + self.read_current()
+
+        self.current_offset = -(avg/10)
+
     def read_current(self):
         tension_read = ljm.eReadName(handle=self.handle, name=self.current_name)
-        return tension_read / self.current_gain
+        return (tension_read / self.current_gain) + self.current_offset
 
     def read_forward_voltage(self, samples=1):
         start_time = time.time()
@@ -58,13 +66,14 @@ class T7_SiC(object):
         results = ljm.eReadNames(self.handle, samples, names)
 
         tension = sum(results)
-        print(f"Temps de lecture de {samples} échantillons en {(time.time() - start_time) * 1000:.2f} ms")
         return (tension / samples) / self.voltage_gain
 
     def mesure_mode(self, mesure: bool):
         if mesure:
+            self.set_gate_voltage(0)
             ljm.eWriteName(self.handle, self.measure_name, 1)
         else:
+            self.set_gate_voltage(self.current_gate_voltage)
             ljm.eWriteName(self.handle, self.measure_name, 0)
 
     def get_thermocouple(self):
@@ -73,7 +82,7 @@ class T7_SiC(object):
     def set_gate_voltage(self, voltage: float):
         ljm.eWriteName(self.handle, self.gate_voltage_name, voltage)
 
-    def stabilise(self, kp=0.5, ki=0.2, tolerance=0.01, max_dV=0.02, v_min=0.0, v_max=5.0, dt=0.001, timeout=5):
+    def stabilise(self, kp=0.2, ki=0.05, tolerance=0.01, max_dV=0.02, v_min=0.0, v_max=5.0, dt=0.001, timeout=5):
         """
         Boucle d'asservissement PI lente et sécurisée pour stabiliser le courant du MOSFET.
 
@@ -142,3 +151,48 @@ class T7_SiC(object):
             time.sleep(dt)
 
         return times, currents, False
+
+    pwm_name = "DIO3"  # FIO3
+    core_clock = 80_000_000  # Horloge interne du T7 (80 MHz)
+
+    def set_pwm(self, frequency: float, duty_cycle: float):
+        """PWM sur FIO3. duty_cycle entre 0 et 1 (ex. 0.25 = 25 %)."""
+        if frequency <= 0:
+            raise ValueError("La fréquence doit être > 0.")
+        duty_cycle = max(0.0, min(1.0, duty_cycle))
+
+        # Choix du plus petit diviseur donnant une roll value valide (32 bits)
+        for divisor in (1, 2, 4, 8, 16, 32, 64, 256):
+            roll = int(round(self.core_clock / (divisor * frequency)))
+            if roll <= 0xFFFFFFFF:
+                break
+        else:
+            raise ValueError("Fréquence trop basse pour le T7.")
+
+        h = self.handle
+        # Configuration de l'horloge 0
+        ljm.eWriteName(h, "DIO_EF_CLOCK0_ENABLE", 0)
+        ljm.eWriteName(h, "DIO_EF_CLOCK0_DIVISOR", divisor)
+        ljm.eWriteName(h, "DIO_EF_CLOCK0_ROLL_VALUE", roll)
+        ljm.eWriteName(h, "DIO_EF_CLOCK0_ENABLE", 1)
+
+        # Configuration du PWM sur FIO3
+        ljm.eWriteName(h, f"{self.pwm_name}_EF_ENABLE", 0)
+        ljm.eWriteName(h, f"{self.pwm_name}_EF_INDEX", 0)  # 0 = PWM out
+        ljm.eWriteName(h, f"{self.pwm_name}_EF_CLOCK_SOURCE", 0)  # Clock0
+        ljm.eWriteName(h, f"{self.pwm_name}_EF_CONFIG_A", int(roll * duty_cycle))
+        ljm.eWriteName(h, f"{self.pwm_name}_EF_ENABLE", 1)
+
+        self._pwm_roll = roll
+        real_freq = self.core_clock / (divisor * roll)
+        print(f"PWM FIO3 : {real_freq:.2f} Hz, {duty_cycle * 100:.1f} %")
+
+    def set_pwm_duty(self, duty_cycle: float):
+        """Change seulement le duty cycle, sans reconfigurer l'horloge."""
+        duty_cycle = max(0.0, min(1.0, duty_cycle))
+        ljm.eWriteName(self.handle, f"{self.pwm_name}_EF_CONFIG_A", int(self._pwm_roll * duty_cycle))
+
+    def stop_pwm(self):
+        ljm.eWriteName(self.handle, f"{self.pwm_name}_EF_ENABLE", 0)
+        ljm.eWriteName(self.handle, "DIO_EF_CLOCK0_ENABLE", 0)
+        ljm.eWriteName(self.handle, "FIO3", 0)  # Sortie ramenée à 0

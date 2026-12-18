@@ -4,6 +4,8 @@ from tkinter import ttk, messagebox
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from labjack import ljm
+from matplotlib.ticker import ScalarFormatter
+
 from T7_SiC import T7_SiC
 import numpy as np
 
@@ -31,7 +33,7 @@ class SiCGUIApp:
 
         self.start_time = time.time()
         self.max_points = 100
-        self.times, self.currents, self.voltages, self.temps = [], [], [], []
+        self.times, self.currents, self.voltages, self.temps, self.internal_temps = [], [], [], [], []
 
         # Construction de l'interface graphique
         self.create_widgets()
@@ -71,6 +73,9 @@ class SiCGUIApp:
         self.lbl_temp_slope = ttk.Label(val_frame, text="Pente Temp. : --- °C/min", font=("Arial", 10, "bold"),
                                         foreground="darkgreen")
         self.lbl_temp_slope.pack(anchor=tk.W, pady=3)
+        self.lbl_tj_val = ttk.Label(val_frame, text="T_jonction (est.) : --- °C", font=("Arial", 11, "bold"),
+                                    foreground="purple")
+        self.lbl_tj_val.pack(anchor=tk.W, pady=3)
 
         # 2. Paramètres (Objectif de courant & Fréquence)
         param_frame = ttk.LabelFrame(control_frame, text="Paramètres de Régulation", padding=10)
@@ -110,10 +115,11 @@ class SiCGUIApp:
         # --- PANNEAU GRAPHIQUE (DROITE) ---
         self.plot_frame = ttk.Frame(main_frame)
         self.plot_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+        self.labjack.set_pwm(10, 0.5)
 
     def _configure_plain_axes(self):
         for ax in (self.ax1, self.ax2, self.ax3):
-            formatter = ScalarFormatter(useOffset=False, style="plain")
+            formatter = ScalarFormatter(useOffset=False)
             formatter.set_scientific(False)
             ax.yaxis.set_major_formatter(formatter)
             ax.xaxis.set_major_formatter(formatter)
@@ -144,9 +150,11 @@ class SiCGUIApp:
 
     def toggle_heating(self):
         active = self.chk_heating_var.get()
-        self.labjack.mesure_mode(active)
+        self.labjack.mesure_mode(not active)
         print(f"🔄 Mode chauffe basculé à : {active}")
         if active:
+            new_obj = float(self.ent_current_obj.get())
+            self.labjack.current_obj = new_obj
             self.labjack.stabilise()
         else:
             self.labjack.current_obj = 0
@@ -185,15 +193,21 @@ class SiCGUIApp:
             current = self.labjack.read_current()
 
             self.labjack.mesure_mode(True)
-            time.sleep(0.01)
+            time.sleep(0.001)
             fwd_voltage = self.labjack.read_forward_voltage()
             self.labjack.mesure_mode(not self.chk_heating_var.get())  # Restaure l'état de la chauffe
 
             temp = self.labjack.get_thermocouple() - 273.15  # Conversion en °C
+            t_junction = 800.8 * fwd_voltage**2 - 1706.9 * fwd_voltage + 791.3
 
-            if temp > 160 :
+            if temp > 170 :
                 self.emergency_stop()
                 return
+
+            if self.chk_heating_var.get():
+                setpoint = self.labjack.current_obj
+                if setpoint != 0 and abs(current - setpoint) / abs(setpoint) > 0.02:
+                    self.labjack.stabilise(timeout=0.1)
 
             # Mise à jour des affichages numériques sur l'interface
             self.lbl_current_val.config(text=f"Courant : {current:.3f} A")
@@ -209,12 +223,14 @@ class SiCGUIApp:
             self.currents.append(current)
             self.voltages.append(fwd_voltage)
             self.temps.append(temp)
+            self.internal_temps.append(t_junction)
 
             if len(self.times) > self.max_points:
                 self.times.pop(0)
                 self.currents.pop(0)
                 self.voltages.pop(0)
                 self.temps.pop(0)
+                self.internal_temps.pop(0)
 
             # Calcul de la pente de température en °C/min sur la fenêtre glissante
             slope_c_per_min = None
@@ -223,6 +239,7 @@ class SiCGUIApp:
                 slope_c_per_min = slope_c_per_sec * 60.0
 
             # Mise à jour des affichages numériques sur l'interface
+            self.lbl_tj_val.config(text=f"T_jonction (est.) : {t_junction:.2f} °C")
             self.lbl_current_val.config(text=f"Courant : {current:.3f} A")
             self.lbl_voltage_val.config(text=f"V_forward : {fwd_voltage:.3f} V")
             self.lbl_temp_val.config(text=f"Température : {temp:.2f} °C")
@@ -243,7 +260,9 @@ class SiCGUIApp:
             self.ax2.grid(True)
 
             self.ax3.clear()
-            self.ax3.plot(self.times, self.temps, 'g-', lw=1.5)
+            self.ax3.plot(self.times, self.temps, 'g-', lw=1.5,label='Thermocouple')
+            self.ax3.plot(self.times, self.internal_temps, 'm-', lw=1.5,label='Jonction')
+            self.ax3.legend(loc='upper left')
             self.ax3.set_ylabel("Température (°C)")
             self.ax3.set_xlabel("Temps (s)")
             self.ax3.grid(True)
@@ -251,6 +270,7 @@ class SiCGUIApp:
             self._configure_plain_axes()
             self.fig.tight_layout()
             self.canvas.draw()
+
 
         except Exception as e:
             print(f"⚠️ Erreur de lecture : {e}")
